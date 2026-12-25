@@ -32,6 +32,7 @@ object ModelPrefsStore {
     const val KEY_MEMORY_BUDGET_MB = "minicpm47_memory_budget_v3_mb"
     const val KEY_MEMORY_BUDGET_V2_MB = "minicpm47_memory_budget_v2_mb"
     const val KEY_RUNTIME_RELOAD = "minicpm47_memory_budget_reload_pending"
+    private const val KEY_MDLA_ENABLED = "mt6991_mdla_enabled"
     const val KEY_CONTEXT_SIZE = "context_size_tokens"
     const val KEY_ELASTIC_RESIZE = "moe_elastic_resize_enabled"
     // One-time migration flag so Xiaomi/Redmi/POCO/BlackShark users upgrading from
@@ -154,6 +155,16 @@ object ModelPrefsStore {
 
     internal fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    /** 实验功能默认关闭，避免未经选择就替换现有 Vulkan 后端。 */
+    fun isMdlaEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_MDLA_ENABLED, false)
+
+    /** 通过现有模型重载机制切换后端，不在生成过程中更换计算设备。 */
+    fun setMdlaEnabled(context: Context, enabled: Boolean) {
+        val preferences = prefs(context)
+        if (preferences.getBoolean(KEY_MDLA_ENABLED, false) == enabled) return
+        preferences.edit().putBoolean(KEY_MDLA_ENABLED, enabled).putBoolean(KEY_RUNTIME_RELOAD, true).apply()
+    }
 
     internal fun isXiaomiDevice(
         manufacturer: String = Build.MANUFACTURER.orEmpty(),

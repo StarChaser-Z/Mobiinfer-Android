@@ -41,6 +41,7 @@
 #include "moe_pressure_bridge.h"
 #include "src/llama-kv-snapshot-store.h"
 #include "moe_memory.h"
+#include "mtk_mdla.h"
 #include "jni_utf8.h"
 
 namespace {
@@ -509,9 +510,10 @@ static mtmd_context                     * g_ctx_vision;
 // 46/460/461 = V-4.6 (instruct/thinking)
 static int                                g_minicpmv_version = 0;
 
-// Runtime accelerator selection: Qualcomm Hexagon NPU -> Mobile Vulkan GPU -> CPU.
+// 联发科仅为标准模型提供可选的矩阵运算加速，不支持 Hexagon 的分块权重。
 enum class RuntimeBackend {
     NPU_HEXAGON,
+    CPU_MDLA,
     GPU_VULKAN,
     CPU,
 };
@@ -520,10 +522,13 @@ static std::mutex       g_backend_mu;
 static bool             g_allow_htp = true;
 static RuntimeBackend   g_active_backend = RuntimeBackend::CPU;
 static std::string      g_backend_description = "CPU";
+static mobiinfer::MdlaDevice g_mdla;
 
+// 与 Kotlin 侧的 RuntimeBackend 共用同一组运行时标识。
 static const char * runtime_backend_code(RuntimeBackend b) {
     switch (b) {
         case RuntimeBackend::NPU_HEXAGON: return "NPU_HEXAGON";
+        case RuntimeBackend::CPU_MDLA:    return "CPU_MDLA";
         case RuntimeBackend::GPU_VULKAN:  return "GPU_VULKAN";
         case RuntimeBackend::CPU:         return "CPU";
     }
@@ -623,6 +628,18 @@ static ggml_backend_dev_t g_cpu_only_devices[1] = { nullptr };
 static std::string g_loaded_model_path;
 static std::string g_loaded_mmproj_path;
 
+// CPU 和 MDLA 共用主机权重。大模型要保留干净的文件映射，MDLA 则需要未重排的原始 GGUF 行。
+static void configure_cpu_params(llama_model_params & p, bool pure_mmap) {
+    p.n_gpu_layers = 0;
+    p.devices = g_cpu_only_devices;
+    p.use_mmap = true;
+    if (pure_mmap) {
+        p.load_mode = LLAMA_LOAD_MODE_MMAP;
+        p.use_extra_bufts = false;
+        p.no_host = true;
+    }
+}
+
 // Only the thread running the synchronous HTP init/probe records these fixed-format events.
 static thread_local FILE * htp_probe_file = nullptr;
 
@@ -710,7 +727,8 @@ static bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
     return usable;
 }
 
-static RuntimeBackend resolve_runtime_backend_locked(std::string & desc_out) {
+// 保留强制指定后端的优先级，仅在用户为本次模型启用 MDLA 时尝试厂商驱动。
+static RuntimeBackend resolve_runtime_backend_locked(std::string & desc_out, bool enable_mdla) {
     std::string force = mobiinfer::android_prop_get("debug.mobiinfer.force_backend");
     std::transform(force.begin(), force.end(), force.begin(), [](unsigned char c) {
         return (char) std::tolower(c);
@@ -760,6 +778,11 @@ static RuntimeBackend resolve_runtime_backend_locked(std::string & desc_out) {
         desc_out = make_htp_desc();
         return RuntimeBackend::NPU_HEXAGON;
     }
+    // 库不可见或找不到专用设备时沿用原来的 Vulkan / CPU 选择。
+    if (enable_mdla && force.empty() && g_mdla.prepare()) {
+        desc_out = g_mdla.description();
+        return RuntimeBackend::CPU_MDLA;
+    }
     if (vk0) {
         desc_out = make_vk_desc();
         return RuntimeBackend::GPU_VULKAN;
@@ -768,10 +791,11 @@ static RuntimeBackend resolve_runtime_backend_locked(std::string & desc_out) {
     return RuntimeBackend::CPU;
 }
 
-static RuntimeBackend refresh_runtime_backend() {
+// 常规探测只决定模型下载格式，实际加载时再按用户设置选择加速器。
+static RuntimeBackend refresh_runtime_backend(bool enable_mdla = false) {
     std::lock_guard<std::mutex> lk(g_backend_mu);
     std::string desc;
-    g_active_backend = resolve_runtime_backend_locked(desc);
+    g_active_backend = resolve_runtime_backend_locked(desc, enable_mdla);
     g_backend_description = desc;
     return g_active_backend;
 }
@@ -1141,6 +1165,10 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeGetBackendDescription(JNIEnv *env, job
         refresh_runtime_backend();
     }
     std::lock_guard<std::mutex> lk(g_backend_mu);
+    // 读取已完成的运算数，不能仅凭设备存在宣称已使用 NPU。
+    if (g_active_backend == RuntimeBackend::CPU_MDLA) {
+        return env->NewStringUTF(g_mdla.description().c_str());
+    }
     return env->NewStringUTF(g_backend_description.c_str());
 }
 
@@ -1331,14 +1359,16 @@ Java_com_mobiinfer_demo_LlamaEngine_lastErrorNative(JNIEnv *env, jobject /*unuse
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_path,
-                                                jstring jexperts_path, jint memory_budget_mb, jint context_size) {
+                                                jstring jexperts_path, jint memory_budget_mb, jint context_size,
+                                                jboolean enable_mdla) {
     g_htp_load_rejected.store(false);
     clear_last_error();
     if (g_moe_runtime || g_model || g_context || g_ctx_vision) {
         LOGw("%s: cleaning up stale native state before loading new model", __func__);
         unload_native_state();
     }
-    RuntimeBackend active_backend = refresh_runtime_backend();
+    // 分离专家文件属于 Hexagon 专用格式，禁止交给标准 GGUF 路径。
+    RuntimeBackend active_backend = refresh_runtime_backend(enable_mdla && !jexperts_path);
     llama_model_params model_params = llama_model_default_params();
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
     g_moe = jexperts_path != nullptr;
@@ -1422,21 +1452,12 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     const bool large_file_mmap = phys_ram > 0 && file_size > 0 &&
         (uint64_t) file_size >= (phys_ram * 50ULL) / 100ULL;
 
-    auto configure_cpu_params = [&](llama_model_params & p, bool pure_mmap) {
-        p.n_gpu_layers = 0;
-        p.devices = g_cpu_only_devices;
-        p.use_mmap = true;
-        if (pure_mmap) {
-            // Large standard MoE GGUFs (12-23 GiB) must stay clean file-backed mmap
-            // with weight repacking disabled; otherwise CPU_REPACK allocates a full
-            // anonymous copy on the heap and triggers Android lmkd OOM kills.
-            p.load_mode = LLAMA_LOAD_MODE_MMAP;
-            p.use_extra_bufts = false;
-            p.no_host = true;
-        }
-    };
-
-    if (active_backend == RuntimeBackend::NPU_HEXAGON) {
+    if (active_backend == RuntimeBackend::CPU_MDLA) {
+        // 模型与 KV 仍在主机内存，只有符合条件的矩阵乘由 GGML 分派到 MDLA。
+        configure_cpu_params(model_params, true);
+        devices[0] = &g_mdla.device;
+        model_params.devices = devices;
+    } else if (active_backend == RuntimeBackend::NPU_HEXAGON) {
         // v73 shares a narrow IOVA window between weights, KV and scratch.
         const int arch = query_hexagon_arch();
         const bool limit_dense_offload = !g_moe && arch > 0 && arch <= 73;
@@ -1569,8 +1590,8 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     }
 
     auto *model = llama_model_load_from_file(model_path, model_params);
-    if (!model && active_backend == RuntimeBackend::GPU_VULKAN) {
-        LOGw("Vulkan GPU model load failed; retrying on CPU fallback");
+    if (!model && (active_backend == RuntimeBackend::GPU_VULKAN || active_backend == RuntimeBackend::CPU_MDLA)) {
+        LOGw("%s model load failed; retrying on CPU fallback", runtime_backend_code(active_backend));
         llama_model_params cpu_params = llama_model_default_params();
         configure_cpu_params(cpu_params, large_file_mmap);
         model = llama_model_load_from_file(model_path, cpu_params);
@@ -2043,8 +2064,10 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
     LOGi("%s: minicpmv_version=%d -> n_ctx=%d", __func__, g_minicpmv_version, n_ctx);
 
     auto *context = init_context(g_model, n_ctx);
-    if (!context && g_active_backend == RuntimeBackend::GPU_VULKAN && !g_loaded_model_path.empty()) {
-        LOGw("%s: Vulkan context prepare failed (n_ctx=%d); reloading model on CPU fallback", __func__, n_ctx);
+    const bool mdla_load = g_active_backend == RuntimeBackend::CPU_MDLA;
+    if (!context && (g_active_backend == RuntimeBackend::GPU_VULKAN || mdla_load) && !g_loaded_model_path.empty()) {
+        LOGw("%s: %s context prepare failed (n_ctx=%d); reloading model on CPU fallback",
+             __func__, runtime_backend_code(g_active_backend), n_ctx);
         if (g_ctx_vision) {
             mtmd_free(g_ctx_vision);
             g_ctx_vision = nullptr;
@@ -2056,12 +2079,11 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
         {
             std::lock_guard<std::mutex> lk(g_backend_mu);
             g_active_backend = RuntimeBackend::CPU;
-            g_backend_description = "CPU (ARM KleidiAI)";
+            g_backend_description = mdla_load ? "CPU (mmap)" : "CPU (ARM KleidiAI)";
         }
         llama_model_params cpu_params = llama_model_default_params();
-        cpu_params.n_gpu_layers = 0;
-        cpu_params.devices = g_cpu_only_devices;
-        cpu_params.use_mmap = true;
+        // MDLA 上下文创建失败时保持文件映射，以免重试期间复制整份模型。
+        configure_cpu_params(cpu_params, mdla_load);
         g_model = llama_model_load_from_file(g_loaded_model_path.c_str(), cpu_params);
         if (g_model) {
             if (!g_loaded_mmproj_path.empty()) {

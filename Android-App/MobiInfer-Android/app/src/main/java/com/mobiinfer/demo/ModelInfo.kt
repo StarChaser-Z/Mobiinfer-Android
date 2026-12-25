@@ -6,6 +6,7 @@ import java.io.File
 /** Active inference accelerator selected at native backend init time. */
 enum class RuntimeBackend {
     NPU_HEXAGON,
+    CPU_MDLA,
     GPU_VULKAN,
     CPU;
 
@@ -13,8 +14,10 @@ enum class RuntimeBackend {
         get() = this == NPU_HEXAGON
 
     companion object {
+        /** 解析实际加载后端，区分联发科的混合执行和高通专用模型。 */
         fun fromNativeCode(code: String?): RuntimeBackend = when (code?.uppercase()) {
             "NPU_HEXAGON" -> NPU_HEXAGON
+            "CPU_MDLA" -> CPU_MDLA
             "GPU_VULKAN" -> GPU_VULKAN
             else -> CPU
         }
@@ -265,7 +268,8 @@ data class ModelInfo(
             val resolvedName = when (backend) {
                 RuntimeBackend.GPU_VULKAN -> std.displayNameGpu
                     ?: displayName.replace(", NPU)", ", GPU)")
-                RuntimeBackend.CPU -> std.displayNameCpu
+                // MDLA 直接读取标准 GGUF，沿用 CPU 权重，不能下载 HTP 专用包。
+                RuntimeBackend.CPU, RuntimeBackend.CPU_MDLA -> std.displayNameCpu
                     ?: displayName.replace(", NPU)", ", CPU)")
                 RuntimeBackend.NPU_HEXAGON -> displayName
             }

@@ -222,6 +222,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupDmaPacing()
         setupContextSize()
         setupSamplingTemperature()
+        setupMdla()
         setupKvSnapshots()
         setupImageParameters()
         setupImageApiSettings()
@@ -2177,6 +2178,18 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.tv_context_size_value).text =
             getString(R.string.context_size_value, currentSize)
         updateContextHintView(findViewById(R.id.tv_context_size_kv_hint), currentSize)
+    }
+
+    /** 只对天玑 9400 平台展示实验开关，恢复偏好时不触发额外重载。 */
+    private fun setupMdla() {
+        if (!LlamaEngine.isMt6991) return
+        findViewById<View>(R.id.card_mdla).visibility = View.VISIBLE
+        findViewById<MaterialSwitch>(R.id.switch_mdla).apply {
+            isChecked = ModelPrefsStore.isMdlaEnabled(this@ModelManagerActivity)
+            setOnCheckedChangeListener { _, enabled ->
+                ModelPrefsStore.setMdlaEnabled(this@ModelManagerActivity, enabled)
+            }
+        }
     }
 
     private fun setupSamplingTemperature() {

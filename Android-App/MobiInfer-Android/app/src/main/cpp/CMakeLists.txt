@@ -81,6 +81,7 @@ endif()
 
 add_library(${CMAKE_PROJECT_NAME} SHARED
         llama_jni.cpp
+        mtk_mdla.cpp
         moe_kvsnap.cpp
         moe_runtime.cpp
         moe_sd_provider.cpp
@@ -113,5 +114,6 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
         llama-common
         mtmd
         voxcpm2_runtime
+        dl
         android
         log)

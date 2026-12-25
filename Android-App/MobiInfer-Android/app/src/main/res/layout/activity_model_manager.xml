@@ -528,6 +528,40 @@
                                 app:tickVisible="false" />
                         </LinearLayout>
 
+                        <!-- 设备识别完成前隐藏整行，其他平台不会留下空白分隔线。 -->
+                        <LinearLayout
+                            android:id="@+id/card_mdla"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:paddingHorizontal="16dp"
+                            android:paddingBottom="14dp"
+                            android:visibility="gone">
+
+                            <View
+                                android:layout_width="match_parent"
+                                android:layout_height="1dp"
+                                android:background="@color/settings_divider" />
+
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/switch_mdla"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="6dp"
+                                android:fontFamily="sans-serif-medium"
+                                android:saveEnabled="false"
+                                android:text="@string/mdla_title"
+                                android:textColor="@color/settings_text_primary"
+                                android:textSize="14.5sp" />
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="@string/mdla_description"
+                                android:textColor="@color/settings_text_secondary"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
                         <View
                             android:id="@+id/div_kv_snapshot"
                             android:layout_width="match_parent"

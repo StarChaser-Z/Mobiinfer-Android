@@ -56,6 +56,11 @@
         <uses-native-library
             android:name="libcdsprpc.so"
             android:required="false" />
+        <!-- Android 12 起需声明可选的厂商库。不同版本的天玑固件会导出不同的 Neuron 适配器。 -->
+        <uses-native-library android:name="libneuronusdk_adapter.mtk.so" android:required="false" />
+        <uses-native-library android:name="libneuronusdk_adapter.8.mtk.so" android:required="false" />
+        <uses-native-library android:name="libneuronusdk_adapter.9.mtk.so" android:required="false" />
+        <uses-native-library android:name="libneuronusdk_adapter.10.mtk.so" android:required="false" />
         <activity
             android:name=".MainActivity"
             android:launchMode="singleTask"

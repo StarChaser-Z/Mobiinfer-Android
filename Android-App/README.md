@@ -20,7 +20,15 @@ The on-device **Android** app shipped with **MobiInfer-Android**. It runs large 
 | In-app **Model Manager** | ✅ Downloads model bundles from ModelScope with `SHA256SUMS` verification |
 | Qwen3-VL-4B (HTP) | ✅ Available as a second model |
 
-> Keep in mind: some vision operators (e.g. position-embedding `UPSCALE`) currently fall back to CPU. Only Hexagon **v79** (validated) is targeted; v73+ builds are produced but not validated on this branch.
+> Some vision operators such as position-embedding `UPSCALE` use the CPU. The Qualcomm path has been validated on Hexagon **v79**. Other v73+ builds remain unverified.
+
+## Dimensity 9400 NPU (experimental)
+
+On MT6991 devices, **Model Manager → Dimensity 9400 NPU (experimental)** is off by default. Changes take effect when the model reloads. If the system does not expose Neuron MDLA to the app, the usual Vulkan or CPU selection still applies.
+
+This mode accepts standard GGUF models only. For batches of 32 to 256 tokens, MDLA can run eligible dense matrix multiplications in FP16. The CPU handles weight conversion, token decoding, vision encoding and unsupported operations. Hexagon HTP tiled expert bundles are incompatible. Conversion overhead and changes in precision can affect speed and output.
+
+After a message, the Model Manager subtitle shows the number of complete matrix multiplications on `MDLA` since model load. `CPU fallback` counts operations the CPU recomputed after an MDLA attempt. Two zeros mean no eligible operation has completed yet.
 
 ## Supported models
 

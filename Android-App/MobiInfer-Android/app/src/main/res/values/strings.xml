@@ -348,6 +348,9 @@
     <string name="context_size_description">The context includes the prompt, history, images and reply. The default is 16K tokens. The maximum depends on the model, chipset, and device RAM. Longer contexts use more memory and may prevent the model from loading. Changes take effect on the next model load.</string>
     <string name="context_size_value">%1$d tokens</string>
     <string name="sampling_temp_title">Sampling temperature</string>
+    <string name="mdla_title">Dimensity 9400 NPU (experimental)</string>
+    <string name="mdla_inactive">MDLA inactive · %1$s</string>
+    <string name="mdla_description">On reload, standard GGUF models try CPU + MDLA in place of Vulkan. The NPU handles eligible prompt batches of 32 or more tokens. Decoding and unsupported operations use the CPU. Speed and output may vary.</string>
     <string name="sampling_temp_description">Controls reply randomness: 0.0 is deterministic greedy decoding, 0.6 is balanced (default), and higher values produce more creative output. Takes effect immediately on the next reply without reloading the model.</string>
     <string name="sampling_temp_reset">Default</string>
     <string name="sampling_temp_tier_greedy">Greedy</string>

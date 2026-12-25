@@ -192,8 +192,19 @@ class LlamaEngine private constructor(
         internal val deviceSocModel: String
             get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else ""
 
-        internal fun isMediaTekDevice(): Boolean =
+        /** 部分厂商报告芯片代号，部分只报告商品名。完整匹配以排除不同平台的 9400e。 */
+        internal val isMt6991: Boolean by lazy {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                (Build.HARDWARE.equals("mt6991", ignoreCase = true) ||
+                    Build.BOARD.equals("mt6991", ignoreCase = true) ||
+                    deviceSocModel.trim().matches(
+                        Regex("""(?i)(?:MediaTek\s+)?(?:MT6991[A-Z]*(?:/\S+)?|Dimensity\s*9400\+?)""")
+                    ))
+        }
+
+        /** 联发科设备跳过仅适用于高通的 HTP 探测。 */
+        internal fun isMediaTekDevice(): Boolean =
+            isMt6991 || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 (Build.SOC_MANUFACTURER.equals("MediaTek", ignoreCase = true) ||
                     (deviceSocModel.startsWith("MT", ignoreCase = true) &&
                         deviceSocModel.getOrNull(2)?.isDigit() == true))
@@ -1963,7 +1974,10 @@ class LlamaEngine private constructor(
     private external fun nativeIsLowVmem(): Boolean
     private external fun setDmaPaceModeNative(mode: Int)
     private external fun getDmaPaceModeNative(): Int
-    private external fun load(modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int): Int
+    /** 把本次加载的加速设置与模型参数一起传给 JNI，避免影响其他推理上下文。 */
+    private external fun load(
+        modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int, enableMdla: Boolean
+    ): Int
     private external fun setImageTokenLimitsNative(minTokens: Int, maxTokens: Int)
     private external fun setElasticResizeEnabledNative(enabled: Boolean)
     // image_max_slice_nums: 1..9 (or -1 for model default).  See JNI for
@@ -2336,8 +2350,10 @@ class LlamaEngine private constructor(
                 setEnableThinkingNative(getEnableThinking(context))
                 setSamplingTemperatureNative(getSamplingTemperature(context))
                 syncResidualProjectionForModelLocked(modelInfo)
+                // 即使偏好随系统备份迁移到其他手机，也只在 MT6991 上启用驱动。
+                val enableMdla = isMt6991 && ModelPrefsStore.isMdlaEnabled(context)
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
-                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize)
+                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize, enableMdla)
                 }.let {
                     if (it != 0) throw modelLoadFailure(AppError.LoadStage.MODEL, it, "Failed to load model (code: $it)${nativeErrorSuffix()}")
                 }
@@ -2418,10 +2434,16 @@ class LlamaEngine private constructor(
                     .getOrDefault(getActiveBackend())
                 val rawActualDesc = runCatching { nativeGetBackendDescription() }
                     .getOrDefault(getActiveBackendDescription())
-                val actualDesc = formatBackendDescription(
+                val backendDesc = formatBackendDescription(
                     rawActualDesc,
                     _htpProbeCrashedFallback.value && !actualBackend.isHexagonNpu,
                 )
+                // 区分未能启用驱动和已启用但尚未遇到合适矩阵的状态。
+                val actualDesc = if (enableMdla && actualBackend != RuntimeBackend.CPU_MDLA) {
+                    context.getString(R.string.mdla_inactive, backendDesc)
+                } else {
+                    backendDesc
+                }
                 loadedBackend = actualBackend
                 loadedBackendDescription = actualDesc
                 if (actualBackend.isHexagonNpu) {
@@ -3640,6 +3662,11 @@ class LlamaEngine private constructor(
                 }
             }
 
+            // 预填充完成后更新本次模型的累计计数，不在逐 token 解码时轮询 JNI。
+            if (loadedBackend == RuntimeBackend.CPU_MDLA) {
+                loadedBackendDescription = nativeGetBackendDescription()
+                RuntimeLogBuffer.log("backend", loadedBackendDescription)
+            }
             Log.i(TAG, "User prompt processed. Generating assistant prompt...")
             _state.value = LlamaState.Generating
             while (!_cancelGeneration) {

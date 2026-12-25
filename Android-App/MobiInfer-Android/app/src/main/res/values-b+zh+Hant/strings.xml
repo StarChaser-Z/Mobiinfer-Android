@@ -347,6 +347,9 @@
     <string name="context_size_description">單次請求的上下文包含提示詞、歷史、圖片和回覆。預設 16K，最大值取決於模型、晶片與裝置記憶體。較長的上下文會佔用更多記憶體，記憶體不足時可能無法載入模型。修改後將在下次載入模型時生效。</string>
     <string name="context_size_value">%1$d tokens</string>
     <string name="sampling_temp_title">取樣溫度 (Temperature)</string>
+    <string name="mdla_title">天璣 9400 NPU（實驗性）</string>
+    <string name="mdla_inactive">MDLA 未啟用 · %1$s</string>
+    <string name="mdla_description">重新載入標準 GGUF 時嘗試以 CPU + MDLA 取代 Vulkan。每批至少 32 個 token 時，NPU 可參與提示詞運算。逐字生成和不支援的運算由 CPU 處理，速度和輸出可能改變。</string>
     <string name="sampling_temp_description">控制回覆的隨機性與創造力：0.0 為確定性貪婪輸出，預設 0.6 兼顧自然流暢與準確度，數值越高越有創意。調節後立即對下一輪回覆生效，無需重新載入模型。</string>
     <string name="sampling_temp_reset">預設</string>
     <string name="sampling_temp_tier_greedy">貪婪確定</string>
