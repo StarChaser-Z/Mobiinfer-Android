@@ -77,6 +77,8 @@ class LlamaEngine private constructor(
             private set
 
         private val _activeBackend = MutableStateFlow(RuntimeBackend.CPU)
+        @Volatile
+        private var probedDefaultBackend = RuntimeBackend.CPU
         val activeBackendFlow: StateFlow<RuntimeBackend> = _activeBackend.asStateFlow()
 
         private val _backendProbed = MutableStateFlow(false)
@@ -210,6 +212,15 @@ class LlamaEngine private constructor(
                         deviceSocModel.getOrNull(2)?.isDigit() == true))
 
         fun getActiveBackend(): RuntimeBackend = _activeBackend.value
+
+        /** 切换模型目录可见性，实际使用的设备仍以加载后 JNI 返回的结果为准。 */
+        internal fun updateMdlaCatalog(context: Context) {
+            _activeBackend.value = if (isMt6991 && ModelPrefsStore.isMdlaEnabled(context)) {
+                RuntimeBackend.CPU_MDLA
+            } else {
+                probedDefaultBackend
+            }
+        }
 
         fun getActiveBackendDescription(): String = activeBackendDescription
 
@@ -1976,7 +1987,8 @@ class LlamaEngine private constructor(
     private external fun getDmaPaceModeNative(): Int
     /** 把本次加载的加速设置与模型参数一起传给 JNI，避免影响其他推理上下文。 */
     private external fun load(
-        modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int, enableMdla: Boolean
+        modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int,
+        enableMdla: Boolean, enableMdlaDecode: Boolean
     ): Int
     private external fun setImageTokenLimitsNative(minTokens: Int, maxTokens: Int)
     private external fun setElasticResizeEnabledNative(enabled: Boolean)
@@ -2222,7 +2234,8 @@ class LlamaEngine private constructor(
                 activeBackendDescription = formattedDesc
                 activeLowVmem = probedLowVmem
                 _htpLoadRejected.value = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
-                _activeBackend.value = probedBackend
+                probedDefaultBackend = probedBackend
+                updateMdlaCatalog(context)
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
                 Log.i(TAG, "Probed runtime backend: $probedBackend ($formattedDesc, low_vmem=$probedLowVmem)")
@@ -2352,8 +2365,9 @@ class LlamaEngine private constructor(
                 syncResidualProjectionForModelLocked(modelInfo)
                 // 即使偏好随系统备份迁移到其他手机，也只在 MT6991 上启用驱动。
                 val enableMdla = isMt6991 && ModelPrefsStore.isMdlaEnabled(context)
+                val enableDecode = enableMdla && ModelPrefsStore.isMdlaDecodeEnabled(context)
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
-                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize, enableMdla)
+                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize, enableMdla, enableDecode)
                 }.let {
                     if (it != 0) throw modelLoadFailure(AppError.LoadStage.MODEL, it, "Failed to load model (code: $it)${nativeErrorSuffix()}")
                 }
@@ -3662,11 +3676,6 @@ class LlamaEngine private constructor(
                 }
             }
 
-            // 预填充完成后更新本次模型的累计计数，不在逐 token 解码时轮询 JNI。
-            if (loadedBackend == RuntimeBackend.CPU_MDLA) {
-                loadedBackendDescription = nativeGetBackendDescription()
-                RuntimeLogBuffer.log("backend", loadedBackendDescription)
-            }
             Log.i(TAG, "User prompt processed. Generating assistant prompt...")
             _state.value = LlamaState.Generating
             while (!_cancelGeneration) {
@@ -3715,6 +3724,11 @@ class LlamaEngine private constructor(
             _state.value = LlamaState.Error(e)
             throw e
         } finally {
+            // 生成结束或用户取消时刷新真实解码计数，避免逐 token 轮询 JNI。
+            if (loadedBackend == RuntimeBackend.CPU_MDLA && nativeLoaded && !_nativeCallTimedOut) {
+                loadedBackendDescription = nativeGetBackendDescription()
+                RuntimeLogBuffer.log("backend", loadedBackendDescription)
+            }
             adpfHint.endInference()
             _prefillProgress.value = null
             pressureController.onInferenceFinished()

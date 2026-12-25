@@ -57,6 +57,13 @@ endif()
 
 add_subdirectory(${LLAMA_SRC} ${CMAKE_BINARY_DIR}/build-llama)
 
+# 只在 Android 引擎中启用主机端解包，复用原有权重布局实现，无需初始化高通 DSP。
+target_sources(llama PRIVATE
+        ${LLAMA_SRC}/src/llama-moe-host.cpp
+        ${LLAMA_SRC}/ggml/src/ggml-hexagon/htp-repack.cpp)
+target_include_directories(llama PRIVATE ${LLAMA_SRC}/ggml/src)
+target_compile_definitions(llama PRIVATE LLAMA_MOE_HOST_TILED)
+
 # Reuse the exact CLI inference core for MoE speculative decoding.
 # Reuse the HTTP routes for the app's optional loopback API, without web UI assets.
 set(SERVER_CORE ${LLAMA_SRC}/tools/server)

@@ -824,6 +824,8 @@ struct llama_model {
     llama_moe_routed_views moe_routed_views(const llama_layer & layer, bool use_dec_window) const;
 
     bool moe_slot_bank_enabled() const;
+    // 仅主机槽位需要把磁盘上的高通分块布局还原为 GGML 行。
+    bool moe_host_tiled() const;
     int32_t moe_slot_bank_size() const;
     void moe_set_prefill_bank_slots(int32_t slots) const;
     int32_t moe_prefill_bank_slots() const;

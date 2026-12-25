@@ -4,6 +4,9 @@
 #endif
 
 #include "llama-model.h"
+#ifdef LLAMA_MOE_HOST_TILED
+#include "llama-moe-host.h"
+#endif
 #include "llama-model-config.h"
 #include "llama-residual-proj.h"
 
@@ -1086,7 +1089,12 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
         throw std::invalid_argument("MoE experts path and slot bank size must be set together");
     }
     if (has_experts) {
-        pimpl->moe_experts = std::make_unique<llama_moe_experts>(params.moe_experts_path);
+        // 只有纯主机权重允许走解包路径；原生 HTP 的模型仍要求配置打包目录。
+        bool unpack_on_host = false;
+#ifdef LLAMA_MOE_HOST_TILED
+        unpack_on_host = params.n_gpu_layers == 0 && !params.use_extra_bufts;
+#endif
+        pimpl->moe_experts = std::make_unique<llama_moe_experts>(params.moe_experts_path, unpack_on_host);
         // 布尔开关：0/false/off = 关，1/true/on = 开，未设 = 默认关；
         // 其它非空值按"开"并告警（与本仓库 LLAMA_MOE_PHASE_REUSE 等只在"首字符非 0"上一致，
         // 但显式把 false/off 当成关 —— 否则 `=false` 会静默把窗口模式换成共享模式，
@@ -2016,6 +2024,14 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
 }
 
 ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+#ifdef LLAMA_MOE_HOST_TILED
+    // 主模型含有占位专家张量时，也必须与真正的只读主模型权重分配到不同缓冲区。
+    if (moe_host_tiled()) {
+        buft_list_t host = {{ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), llama_moe_host::buffer_type()}};
+        return ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list,
+                                pimpl->dev_output.buft_list, &host, tn, ne, flags);
+    }
+#endif
     // 内容不由模型文件提供、而是在运行时写入的张量走这里（目前只有 MoE 专家）。
     //
     // 关键是把 buft_list 换成**只含一个 buft** 的列表：那个 buft 不是设备默认值，
@@ -2048,6 +2064,12 @@ ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml,
 }
 
 ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, ggml_type type) {
+#ifdef LLAMA_MOE_HOST_TILED
+    // 稠密参数留在只读 GGUF 映射里，专家槽位必须单独分配成可写的主机内存。
+    if (moe_host_tiled()) {
+        return ml.create_tensor_alloc(hparams, llama_moe_host::buffer_type(), tn.str(), ne, type);
+    }
+#endif
     // gguf 里没有这个专家张量（已剥离），只能用 experts manifest 的形状/类型合成。
     // 必须放在 alloc_only_buft 上：专家内容是 preadv 运行时写入的，不能被 mmap
     // 的文件映射包住（见 create_tensor_own_alloc 的说明）。
@@ -2440,6 +2462,16 @@ bool llama_model::moe_slot_bank_enabled() const {
     return pimpl->moe_experts != nullptr;
 }
 
+// 清单决定磁盘格式，不能将普通外置 GGUF 权重当成分块数据处理。
+bool llama_model::moe_host_tiled() const {
+#ifdef LLAMA_MOE_HOST_TILED
+    return pimpl->moe_experts && params.n_gpu_layers == 0 && !params.use_extra_bufts &&
+           llama_moe::moe_pack_is_tiled(pimpl->moe_experts->pack_layout());
+#else
+    return false;
+#endif
+}
+
 int32_t llama_model::moe_slot_bank_size() const {
     return pimpl->moe_experts ? params.moe_slot_bank : 0;
 }
@@ -2546,6 +2578,8 @@ void llama_model::release_moe_shared_bank() const {
 }
 
 int32_t llama_model::moe_decode_window() const {
+    // 主机解包使用各层共享的槽位，不为每一层单独预留 DSP 解码窗口。
+    if (moe_host_tiled()) return 0;
     if (llama_moe::env::str("LLAMA_MOE_BASELESS_POOL") == "1" || !pimpl->moe_experts) {
         return 0;
     }
@@ -3802,7 +3836,8 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
             slots_for(tensor_name),
             entry->type,
             entry->bytes_per_expert,
-            entry->compact_q3k);
+            // 紧凑 Q3_K 只用于磁盘，主机槽位保存普通 Q3_K 块。
+            entry->compact_q3k && !moe_host_tiled());
         return tensor;
     };
 

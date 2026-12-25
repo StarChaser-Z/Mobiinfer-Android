@@ -350,7 +350,10 @@
     <string name="sampling_temp_title">Sampling temperature</string>
     <string name="mdla_title">Dimensity 9400 NPU (experimental)</string>
     <string name="mdla_inactive">MDLA inactive · %1$s</string>
-    <string name="mdla_description">On reload, standard GGUF models try CPU + MDLA in place of Vulkan. The NPU handles eligible prompt batches of 32 or more tokens. Decoding and unsupported operations use the CPU. Speed and output may vary.</string>
+    <string name="mdla_description">Show tiled MoE models. After reload, try CPU + MDLA for prompt processing. Unsupported operations run on the CPU.</string>
+    <string name="mdla_decode_title">NPU token decoding</string>
+    <string name="mdla_decode_description">Also try MDLA for dense and routed expert matrix multiplications during generation. Converting weights may slow generation or change output. Takes effect on reload.</string>
+    <string name="model_desc_mdla_tiled">Experimental tiled MoE. The CPU unpacks experts on demand. MDLA can run matrix multiplications. No Snapdragon DSP required. Speculative decoding is disabled.</string>
     <string name="sampling_temp_description">Controls reply randomness: 0.0 is deterministic greedy decoding, 0.6 is balanced (default), and higher values produce more creative output. Takes effect immediately on the next reply without reloading the model.</string>
     <string name="sampling_temp_reset">Default</string>
     <string name="sampling_temp_tier_greedy">Greedy</string>

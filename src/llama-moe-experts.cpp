@@ -360,7 +360,8 @@ uint32_t llama_moe_expert_crc32(uint32_t checksum, const void * bytes, size_t si
     return ~crc;
 }
 
-llama_moe_experts::llama_moe_experts(const char * input_path) {
+// 解析专家清单。主机解包直接读取清单所在目录，禁止同时指定 DSP 的文件覆盖目录。
+llama_moe_experts::llama_moe_experts(const char * input_path, bool unpack_on_host) {
     namespace fs = std::filesystem;
 
     if (!input_path || input_path[0] == '\0') {
@@ -403,7 +404,10 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
         if (!llama_moe::moe_pack_is_tiled(pack_layout_)) {
             throw std::runtime_error("unsupported backend expert layout");
         }
-        if (packed_dir.empty() || !fs::equivalent(fs::path(packed_dir), manifest_dir)) {
+        if (unpack_on_host && !packed_dir.empty()) {
+            throw std::runtime_error("host expert unpacking conflicts with LLAMA_MOE_HTP_PACKED_DIR");
+        }
+        if (!unpack_on_host && (packed_dir.empty() || !fs::equivalent(fs::path(packed_dir), manifest_dir))) {
             throw std::runtime_error("tiled expert manifest requires LLAMA_MOE_HTP_PACKED_DIR pointing at its directory");
         }
     } else if (!packed_dir.empty()) {

@@ -33,6 +33,7 @@ object ModelPrefsStore {
     const val KEY_MEMORY_BUDGET_V2_MB = "minicpm47_memory_budget_v2_mb"
     const val KEY_RUNTIME_RELOAD = "minicpm47_memory_budget_reload_pending"
     private const val KEY_MDLA_ENABLED = "mt6991_mdla_enabled"
+    private const val KEY_MDLA_DECODE = "mt6991_mdla_decode"
     const val KEY_CONTEXT_SIZE = "context_size_tokens"
     const val KEY_ELASTIC_RESIZE = "moe_elastic_resize_enabled"
     // One-time migration flag so Xiaomi/Redmi/POCO/BlackShark users upgrading from
@@ -159,11 +160,22 @@ object ModelPrefsStore {
     /** 实验功能默认关闭，避免未经选择就替换现有 Vulkan 后端。 */
     fun isMdlaEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_MDLA_ENABLED, false)
 
+    /** 小批解码可能慢于 CPU，用户需单独选择。 */
+    fun isMdlaDecodeEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_MDLA_DECODE, false)
+
+    /** 修改主开关后在下次加载时切换设备。 */
+    fun setMdlaEnabled(context: Context, enabled: Boolean) =
+        setMdlaOption(context, KEY_MDLA_ENABLED, enabled)
+
+    /** 解码设备会改变计算图调度，因此也需要重新加载。 */
+    fun setMdlaDecodeEnabled(context: Context, enabled: Boolean) =
+        setMdlaOption(context, KEY_MDLA_DECODE, enabled)
+
     /** 通过现有模型重载机制切换后端，不在生成过程中更换计算设备。 */
-    fun setMdlaEnabled(context: Context, enabled: Boolean) {
+    private fun setMdlaOption(context: Context, key: String, enabled: Boolean) {
         val preferences = prefs(context)
-        if (preferences.getBoolean(KEY_MDLA_ENABLED, false) == enabled) return
-        preferences.edit().putBoolean(KEY_MDLA_ENABLED, enabled).putBoolean(KEY_RUNTIME_RELOAD, true).apply()
+        if (preferences.getBoolean(key, false) == enabled) return
+        preferences.edit().putBoolean(key, enabled).putBoolean(KEY_RUNTIME_RELOAD, true).apply()
     }
 
     internal fun isXiaomiDevice(

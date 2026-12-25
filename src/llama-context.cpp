@@ -341,6 +341,11 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+    // 主机槽位按层复用，即使每个 token 选择完全不同的专家，单个微批也必须放得下。
+    if (model.moe_host_tiled()) {
+        const uint32_t max_rows = model.moe_slot_bank_size() / hparams.n_expert_used;
+        cparams.n_ubatch = std::min(cparams.n_ubatch, max_rows);
+    }
 
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;

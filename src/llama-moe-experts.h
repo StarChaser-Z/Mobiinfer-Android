@@ -42,7 +42,7 @@ struct llama_moe_experts_entry {
 
 class llama_moe_experts {
 public:
-    explicit llama_moe_experts(const char * input_path);
+    explicit llama_moe_experts(const char * input_path, bool unpack_on_host = false);
 
     const llama_moe_experts_entry * find(const char * tensor_name) const;
 

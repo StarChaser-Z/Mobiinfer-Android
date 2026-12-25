@@ -12,6 +12,8 @@ struct MdlaDevice {
     ggml_backend_device device{};
     std::atomic<uint64_t> completed{0};
     std::atomic<uint64_t> fallbacks{0};
+    std::atomic<uint64_t> decoded{0};
+    bool allow_decode = false;
 
     // 仅在固件提供可定向执行的 MDLA 时返回设备，调用前必须先释放上一个模型。
     ggml_backend_dev_t prepare();

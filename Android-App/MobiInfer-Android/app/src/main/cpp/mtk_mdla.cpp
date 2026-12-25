@@ -189,23 +189,34 @@ struct Program {
     }
 };
 
-// 仅接管预填充时的稠密权重矩阵乘。单 token 解码、注意力、专家路由和指定精度的节点留给 CPU。
-bool supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
-    if (op->op != GGML_OP_MUL_MAT || op->op_params[0] != GGML_PREC_DEFAULT ||
-        op->op_params[1] != GGML_HINT_NONE) return false;
+// 仅接收普通权重矩阵和单 token 的路由专家矩阵。注意力、路由选择和高精度节点保留在 CPU。
+bool supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    const bool decode = static_cast<MdlaDevice *>(dev->context)->allow_decode;
+    const bool routed = op->op == GGML_OP_MUL_MAT_ID;
+    if (routed ? !decode : op->op != GGML_OP_MUL_MAT) return false;
+    if (op->op_params[0] != GGML_PREC_DEFAULT || op->op_params[1] != GGML_HINT_NONE) return false;
     const auto * w = op->src[0];
     const auto * x = op->src[1];
-    if (!w->buffer || w->op != GGML_OP_NONE || !ggml_backend_buffer_is_host(w->buffer) ||
-        ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-        x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
-    if (!ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(op) ||
+    // 分块专家的不同层可共享槽位，视图的缓冲区归属以底层权重为准。
+    const auto * base = w->view_src ? w->view_src : w;
+    if (!base->buffer || base->op != GGML_OP_NONE || !ggml_backend_buffer_is_host(base->buffer) ||
+        ggml_backend_buffer_get_usage(base->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+        x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || op->view_src ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(op)) return false;
 
-    // 排除过小的投影和超大词表，限制每次转换的工作集，并确保内积维度对齐。
     const int64_t m = x->ne[1], k = w->ne[0], n = w->ne[1];
-    return m >= 32 && m <= 256 && k >= 256 && k <= 16384 && n >= 256 && n <= 16384 &&
-           k % 32 == 0 && n % 32 == 0 && x->ne[0] == k && op->ne[0] == n && op->ne[1] == m &&
-           (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32 || ggml_get_type_traits(w->type)->to_float);
+    if (k < 256 || k > 16384 || n < 256 || n > 16384 || k % 32 || n % 32 ||
+        x->ne[0] != k || op->ne[0] != n || m < 1 || m > 256 ||
+        (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32 && !ggml_get_type_traits(w->type)->to_float)) return false;
+    if (routed) {
+        // 每个路由索引取一个槽位，输入可以按专家广播。多 token 专家分组仍用 CPU 的批量实现。
+        const auto * ids = op->src[2];
+        return ids && ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_is_vector(ids) &&
+               ggml_is_matrix(x) && ggml_is_matrix(op) && w->ne[3] == 1 &&
+               ids->ne[0] == op->ne[1] && ids->ne[0] % m == 0;
+    }
+    return ggml_is_matrix(w) && ggml_is_matrix(x) && ggml_is_matrix(op) &&
+           op->ne[1] == m && (m > 1 || decode);
 }
 
 struct Session {
@@ -236,12 +247,9 @@ struct Session {
         std::fill(weights.begin() + elements, weights.end(), 0);
     }
 
-    // 按批长分档缓存驱动编译结果，权重块的 FP16 暂存空间最多占用 16 MiB。
-    bool multiply(ggml_tensor * op) {
-        const auto * w = op->src[0];
-        const auto * x = op->src[1];
-        const uint32_t m = x->ne[1], k = w->ne[0], n = w->ne[1];
-        const uint32_t batch = m <= 64 ? 64 : (m <= 128 ? 128 : 256);
+    // 按批长缓存驱动编译结果，单行和补零图分开缓存，权重块暂存空间最多 16 MiB。
+    bool matmul(const ggml_tensor * w, const float * x, float * dst, uint32_t m, uint32_t batch) {
+        const uint32_t k = w->ne[0], n = w->ne[1];
         const uint32_t width = std::min(n, k <= 4096 ? 2048u : (k <= 8192 ? 1024u : 512u));
         auto [it, fresh] = programs.try_emplace(Shape{batch, k, width});
         auto & program = it->second;
@@ -250,7 +258,7 @@ struct Session {
             if (candidate->compile(batch, k, width)) {
                 program = std::move(candidate);
             } else {
-                LOGw("MDLA: unsupported graph [%u,%u,%u], using CPU", batch, k, width);
+                LOGw("MDLA: unsupported graph [%u,%u,%u]", batch, k, width);
             }
         }
         // 同一会话内不反复编译被固件拒绝的尺寸。
@@ -259,9 +267,8 @@ struct Session {
         input.resize(batch * k);
         weights.resize(width * k);
         output.resize(batch * width);
-        ggml_fp32_to_fp16_row(static_cast<const float *>(x->data), input.data(), m * k);
+        ggml_fp32_to_fp16_row(x, input.data(), m * k);
         std::fill(input.begin() + m * k, input.end(), 0);
-        auto * dst = static_cast<float *>(op->data);
         for (uint32_t first = 0; first < n; first += width) {
             const uint32_t count = std::min(width, n - first);
             pack_weights(w, first, count, k);
@@ -274,7 +281,8 @@ struct Session {
                 const auto * values = output.data() + i * width;
                 for (uint32_t j = 0; j < count; ++j) {
                     if ((values[j] & 0x7c00u) == 0x7c00u) {
-                        LOGw("MDLA: non-finite result in %s, using CPU", op->name);
+                        LOGw("MDLA: non-finite result in %s", w->name);
+                        program.reset();
                         return false;
                     }
                 }
@@ -282,6 +290,36 @@ struct Session {
             }
         }
         return true;
+    }
+
+    // 优先执行原生单行乘法。部分固件只接收对齐的批长，补零后只写回真实行。
+    bool single_row(const ggml_tensor * w, const float * x, float * dst) {
+        return matmul(w, x, dst, 1, 1) || matmul(w, x, dst, 1, 32);
+    }
+
+    // 读取 GGML 已经完成路由映射的槽位编号，切勿把它当成磁盘上的专家序号。
+    bool multiply(ggml_tensor * op) {
+        const auto * w = op->src[0];
+        const auto * x = op->src[1];
+        const auto * src = static_cast<const float *>(x->data);
+        auto * dst = static_cast<float *>(op->data);
+        if (op->op == GGML_OP_MUL_MAT_ID) {
+            const auto * ids = static_cast<const int32_t *>(op->src[2]->data);
+            ggml_tensor matrix = *w;
+            matrix.ne[2] = 1;
+            matrix.nb[3] = matrix.nb[2];
+            for (int64_t i = 0; i < op->ne[1]; ++i) {
+                // 任何专家失败都要重算整个节点，包括此前已经完成的其他专家。
+                if (ids[i] < 0 || ids[i] >= w->ne[2]) return false;
+                matrix.data = static_cast<uint8_t *>(w->data) + ids[i] * w->nb[2];
+                if (!single_row(&matrix, src + (i % x->ne[1]) * x->ne[0], dst + i * op->ne[0])) return false;
+            }
+            return true;
+        }
+        const uint32_t m = x->ne[1];
+        if (m == 1) return single_row(w, src, dst);
+        const uint32_t batch = m <= 32 ? 32 : (m <= 64 ? 64 : (m <= 128 ? 128 : 256));
+        return matmul(w, src, dst, m, batch);
     }
 };
 
@@ -345,6 +383,7 @@ ggml_backend_dev_t MdlaDevice::prepare() {
     if (!neuron().mdla) return nullptr;
     completed = 0;
     fallbacks = 0;
+    decoded = 0;
     device.context = this;
     auto & iface = device.iface;
     // 名称供调度日志使用，描述用于区分厂商实现。
@@ -378,7 +417,7 @@ ggml_backend_dev_t MdlaDevice::prepare() {
 // 仅在完成过整次矩阵乘后显示 MDLA 参与推理，回退次数单独列出。
 std::string MdlaDevice::description() const {
     const auto done = completed.load();
-    return std::string(done ? "CPU + MDLA " : "CPU · MDLA ") + std::to_string(done) +
+    return "MDLA " + std::to_string(done) + (allow_decode ? " · decode " + std::to_string(decoded.load()) : "") +
            " · CPU fallback " + std::to_string(fallbacks.load());
 }
 

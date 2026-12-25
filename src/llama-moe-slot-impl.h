@@ -1275,6 +1275,8 @@ struct llama_moe_slot_runtime::impl {
         size_t stride = 0;
         std::string path;
         const llama_moe_packed_shard * index = nullptr;
+        // 主机槽位只能放解包后的数据，不能用 DSP 直接写入槽位的合并读路径。
+        bool unpack_on_host = false;
     };
 
     struct layer_state {

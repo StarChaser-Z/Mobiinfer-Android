@@ -349,7 +349,10 @@
     <string name="sampling_temp_title">采样温度 (Temperature)</string>
     <string name="mdla_title">天玑 9400 NPU（实验性）</string>
     <string name="mdla_inactive">MDLA 未启用 · %1$s</string>
-    <string name="mdla_description">重新加载标准 GGUF 时尝试用 CPU + MDLA 替代 Vulkan。每批至少 32 个 token 时，NPU 可参与提示词计算。逐字生成和不支持的运算由 CPU 处理，速度和输出可能变化。</string>
+    <string name="mdla_description">显示分块 MoE 模型。重新加载后，尝试用 CPU + MDLA 处理提示词。不支持的运算交给 CPU。</string>
+    <string name="mdla_decode_title">NPU 逐 token 解码</string>
+    <string name="mdla_decode_description">生成时也尝试用 MDLA 计算稠密层和路由专家的矩阵乘。需要转换权重，可能变慢或影响输出。重新加载后生效。</string>
+    <string name="model_desc_mdla_tiled">分块 MoE 实验版。CPU 按需解包专家，MDLA 可参与矩阵乘。无需骁龙 DSP，不启用投机解码。</string>
     <string name="sampling_temp_description">控制回复的随机性与创造力：0.0 为确定性贪心输出，默认 0.6 兼顾自然流畅与准确度，数值越高越有创意。调节后立即对下一轮回复生效，无需重新加载模型。</string>
     <string name="sampling_temp_reset">默认</string>
     <string name="sampling_temp_tier_greedy">贪心确定</string>

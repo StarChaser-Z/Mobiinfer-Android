@@ -24,11 +24,13 @@ The on-device **Android** app shipped with **MobiInfer-Android**. It runs large 
 
 ## Dimensity 9400 NPU (experimental)
 
-On MT6991 devices, **Model Manager → Dimensity 9400 NPU (experimental)** is off by default. Changes take effect when the model reloads. If the system does not expose Neuron MDLA to the app, the usual Vulkan or CPU selection still applies.
+On MT6991 devices, enable **Model Manager → Dimensity 9400 NPU (experimental)** to show tiled models labeled **MoE · MDLA** alongside standard GGUF variants. Both this option and **NPU token decoding** are off by default. Changes take effect on model reload.
 
-This mode accepts standard GGUF models only. For batches of 32 to 256 tokens, MDLA can run eligible dense matrix multiplications in FP16. The CPU handles weight conversion, token decoding, vision encoding and unsupported operations. Hexagon HTP tiled expert bundles are incompatible. Conversion overhead and changes in precision can affect speed and output.
+MDLA can run eligible FP16 matrix multiplications during prompt processing. Token decoding adds dense and routed expert matrix multiplications during generation. If the driver rejects a single row, the app retries with zero padding to 32 rows. The CPU recomputes failed nodes. Conversion and padding may reduce speed, and FP16 may change output.
 
-After a message, the Model Manager subtitle shows the number of complete matrix multiplications on `MDLA` since model load. `CPU fallback` counts operations the CPU recomputed after an MDLA attempt. Two zeros mean no eligible operation has completed yet.
+The experimental loader accepts complete `hexagon-tiled-v1` and `hexagon-tiled-q3k-compact-v1` expert bundles. The CPU unpacks selected experts on demand into 64 shared slots without a second copy of the model on disk. The CPU handles routing, sampling and vision. The Qualcomm DSP and speculative decoding stay off. Without Neuron MDLA, tiled models use the CPU and standard GGUF models use the usual Vulkan or CPU selection.
+
+After generation, the Model Manager subtitle shows counts since model load. `MDLA` counts complete matrix multiplication nodes on the NPU. When token decoding is enabled, `decode` counts generation steps with at least one completed NPU node. `CPU fallback` counts nodes recomputed after an NPU attempt.
 
 ## Supported models
 

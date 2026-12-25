@@ -2,6 +2,10 @@
 // O_DIRECT/preadv read engine, read-merging, lookahead prefetch, and wave install.
 
 #include "llama-moe-slot-impl.h"
+#ifdef LLAMA_MOE_HOST_TILED
+#include "llama-moe-host.h"
+#include <filesystem>
+#endif
 #include "llama-thread-affinity.h"
 
 #if defined(__linux__)
@@ -1478,6 +1482,17 @@ void llama_moe_slot_runtime::impl::bind(layer_state & state, ggml_tensor * tenso
             }
         }
     }
+#ifdef LLAMA_MOE_HOST_TILED
+    // 主机槽位是原始 GGML 行布局。磁盘字节数需独立计算，尤其不能用 Q3_K 的槽位步长读盘。
+    if (model.moe_host_tiled()) {
+        if (tensor->nb[2] != entry->bytes_per_expert || tensor->type != entry->type ||
+            (entry->shape[0] && (tensor->ne[0] != entry->shape[0] || tensor->ne[1] != entry->shape[1] ||
+                                 entry->shape[2] != entry->expert_count))) {
+            throw std::runtime_error(format("host expert shape mismatch: %s", tensor->name));
+        }
+        tiled_bytes = llama_moe_host::matrix_bytes(tensor, entry->compact_q3k);
+    }
+#endif
     if (!env.htp_packed_dir.empty() && !tiled_bytes) {
         throw std::runtime_error(format("backend cannot bind offline tiled expert tensor '%s'", ggml_get_name(tensor)));
     }
@@ -1488,13 +1503,14 @@ void llama_moe_slot_runtime::impl::bind(layer_state & state, ggml_tensor * tenso
 
 llama_moe_slot_runtime::impl::tiled_span llama_moe_slot_runtime::impl::get_tiled_span(const std::vector<binding> & bindings, const std::vector<size_t> & order,
                           const std::string & raw_path) const {
-    if (env.htp_packed_dir.empty() || bindings.empty()) {
+    if (bindings.empty() || (env.htp_packed_dir.empty() && !model.moe_host_tiled())) {
         return {};
     }
     if (raw_path.empty() || bindings.size() > 8) {
         throw std::runtime_error("invalid offline tiled expert families");
     }
     tiled_span result;
+    result.unpack_on_host = model.moe_host_tiled();
     result.index = bindings.front().entry->packed.get();
     for (const auto & b : bindings) {
         if (b.entry->packed.get() != result.index) {
@@ -1505,7 +1521,7 @@ llama_moe_slot_runtime::impl::tiled_span llama_moe_slot_runtime::impl::get_tiled
         }
         result.stride += b.tiled_bytes;
     }
-    if (result.index) {
+    if (result.index || result.unpack_on_host) {
         size_t offset = 0;
         for (const size_t i : order) {
             const auto & entry = *bindings[i].entry;
@@ -1517,9 +1533,21 @@ llama_moe_slot_runtime::impl::tiled_span llama_moe_slot_runtime::impl::get_tiled
         if (offset != bindings.front().entry->expert_stride) {
             throw std::runtime_error("offline tiled expert families do not cover the manifest record");
         }
-        if (result.stride != result.index->stride) {
+        if (result.index && result.stride != result.index->stride) {
             throw std::runtime_error("offline tiled expert stride disagrees with its checksum index");
         }
+#ifdef LLAMA_MOE_HOST_TILED
+        // 旧包没有逐专家 CRC，仍须确认文件覆盖所有完整记录。稀疏包缺少权重时不能按零权重推理。
+        if (result.unpack_on_host) {
+            const size_t count = bindings.front().entry->expert_count;
+            if (!count || !result.stride || result.stride > SIZE_MAX / count ||
+                std::filesystem::file_size(raw_path) != result.stride * count ||
+                (result.index && !result.index->materialized.empty() &&
+                 std::find(result.index->materialized.begin(), result.index->materialized.end(), 0) != result.index->materialized.end())) {
+                throw std::runtime_error("incomplete tiled expert file: " + raw_path);
+            }
+        }
+#endif
         result.path = raw_path;
     } else {
         const size_t slash = raw_path.find_last_of("/\\");
@@ -1944,6 +1972,8 @@ auto select_io_layout(const State & state, bool window_mode) {
 
 template <typename Layout>
 int merge_layout_families(const Layout & layout) {
+    // 合并读会把磁盘分块直接覆盖在 GGML 行上，主机解包只能通过单专家读取发布。
+    if (layout.tiled->unpack_on_host) return -1;
     const int n_fam = (int) layout.order->size();
     if (n_fam <= 0 || n_fam > 8 || layout.stride == 0 || layout.path->empty()) {
         return -1;
@@ -2119,6 +2149,12 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
     if (tiled.stride && mode == 0) {
         struct iovec packed_iov[8];
         if (order.empty() || order.size() > 8) throw std::runtime_error("invalid packed expert families");
+#ifdef LLAMA_MOE_HOST_TILED
+        // 每个 I/O 线程只保留一个专家的暂存区，读完并校验全部矩阵后才写入共享槽位。
+        static thread_local std::vector<uint8_t> packed_record;
+        size_t cursor = 0;
+        if (tiled.unpack_on_host) packed_record.resize(tiled.stride);
+#endif
         for (size_t i = 0; i < order.size(); ++i) {
             // K8 split 时每个 backing 只有 per = width/K 个 slot，必须用局部下标，
             // 否则 (slot=87) 会越过 per=11 的 backing 边界。
@@ -2133,6 +2169,16 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
             if (local_slot < 0 || local_slot >= target->ne[2]) {
                 throw std::runtime_error("offline tiled expert destination slot out of range");
             }
+#ifdef LLAMA_MOE_HOST_TILED
+            if (tiled.unpack_on_host) {
+                if (window_mode || target != b.tensor || b.tiled_bytes > packed_record.size() - cursor) {
+                    throw std::runtime_error("invalid tiled host bank mapping");
+                }
+                packed_iov[i] = { packed_record.data() + cursor, b.tiled_bytes };
+                cursor += b.tiled_bytes;
+                continue;
+            }
+#endif
             packed_iov[i] = { (uint8_t *) target->data + (size_t) local_slot * b.tiled_bytes, b.tiled_bytes };
             // PR K8: 校验写入地址确实落在目标层该 family 的 backing 内。
             if (!shared && window_mode && !state.dec_bind_fams.empty()) {
@@ -2141,9 +2187,10 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
         }
         const size_t packed_offset = (size_t) expert_pos * tiled.stride;
         const int64_t read_start = now_ns();
-        const bool cached = global_slots && packed_slot_copy(state_idx, expert, slot_use, packed_iov, order.size(), false);
+        const bool cached = !tiled.unpack_on_host && global_slots &&
+                packed_slot_copy(state_idx, expert, slot_use, packed_iov, order.size(), false);
         direct_read incoming{*this};
-        const bool read_to_chunk = !cached && direct_buft && direct_small &&
+        const bool read_to_chunk = !tiled.unpack_on_host && !cached && direct_buft && direct_small &&
                 reserve_direct_read(incoming, packed_iov, order.size());
         int packed_fd = -1;
         if (!cached) {
@@ -2152,7 +2199,7 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
         }
         const int64_t read_ns = now_ns() - read_start;
         stats.pread_ns.fetch_add(read_ns, std::memory_order_relaxed);
-        if (!cached && tiled.index && verify_crc_enabled()) {
+        if (!cached && tiled.index && (tiled.unpack_on_host || verify_crc_enabled())) {
             if (need_crc_verify(state_idx, expert)) {
                 const int64_t crc_start = now_ns();
                 uint32_t checksum = 0;
@@ -2173,6 +2220,15 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
             !verify_slot_bytes(tiled.path, packed_offset, packed_iov, (int) order.size())) {
             throw std::runtime_error("offline tiled expert slot verification failed");
         }
+#ifdef LLAMA_MOE_HOST_TILED
+        // 复用逻辑专家到物理记录的映射和 CRC 校验，解包成功后才能由上层发布槽位。
+        if (tiled.unpack_on_host) {
+            for (size_t i = 0; i < order.size(); ++i) {
+                const auto & b = bindings[order[i]];
+                llama_moe_host::unpack(packed_iov[i].iov_base, b.tensor, slot_use, b.entry->compact_q3k);
+            }
+        }
+#endif
 #if defined(__linux__)
         // Once retained in a DSP cache slot, the same expert pages need not
         // occupy Linux page cache too. This advice changes no file bytes.
@@ -2187,7 +2243,7 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
         if (io_out) *io_out = io;
         if (!cached) {
             if (read_to_chunk) finish_direct_read(incoming, state_idx, expert, slot_use);
-            else if (global_slots) packed_slot_copy(state_idx, expert, slot_use, packed_iov, order.size(), true);
+            else if (!tiled.unpack_on_host && global_slots) packed_slot_copy(state_idx, expert, slot_use, packed_iov, order.size(), true);
             stats.n_bytes.fetch_add(tiled.stride, std::memory_order_relaxed);
             stats.n_miss.fetch_add(1, std::memory_order_relaxed);
         }
@@ -3639,7 +3695,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     // managed（slot_manager / READY=1）路径也合并：读完后逐个补 finish_managed。
     // 但 io_budget 打开时不合并 —— 它按 per-expert permit 限流，一次拿 k 个 permit
     // 会改变等待/优先级语义（limit 小于 k 时还会死锁）。
-    const bool merge_active = gate.sort_demand;
+    const bool merge_active = gate.sort_demand && !state.tiled.unpack_on_host;
     if (merge_active && n > 1) {
         std::stable_sort(pending.begin(), pending.end(),
             [&](const pending_install & a, const pending_install & b) {
@@ -3870,6 +3926,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     bool chunk_steal_done = false;
 #ifndef _WIN32
     const bool chunk_steal_policy =
+        !state.tiled.unpack_on_host &&
         env.io_chunk_steal > 0 &&
         window_mode &&
         !merge_active &&

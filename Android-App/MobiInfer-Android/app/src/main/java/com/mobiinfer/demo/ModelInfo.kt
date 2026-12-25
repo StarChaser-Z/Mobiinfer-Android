@@ -250,8 +250,23 @@ data class ModelInfo(
     fun isSupportedOn(backend: RuntimeBackend): Boolean {
         if (backend.isHexagonNpu) return true
         if (isImage) return false
+        // 分块格式以清单为准。部分 MiniCPM 的专家目录名只有 experts。
+        if (backend == RuntimeBackend.CPU_MDLA && expertsDirectory != null) return true
         return expertsDirectory == null || standardVariant != null
     }
+
+    /** 沿用分块包的文件目录及校验清单，和标准 GGUF 同时存在时另设选择 ID。 */
+    private fun forHostExperts(): ModelInfo = copy(
+        id = if (standardVariant == null) id else id + "-tiled",
+        displayName = displayName.replace(", NPU)", ", MoE · MDLA)"),
+        descriptionResName = "model_desc_mdla_tiled",
+        storageDirName = effectiveDirName,
+        standardVariant = null,
+        // 主机路径没有高通投机服务，不强制检查或额外下载独立草稿。
+        draftFileName = null,
+        draftSha256 = null,
+        supplementalDraftSha256 = null,
+    )
 
     /**
      * Returns the variant of this model appropriate for [backend].
@@ -264,12 +279,17 @@ data class ModelInfo(
     fun resolvedForBackend(backend: RuntimeBackend): ModelInfo {
         if (backend.isHexagonNpu) return this
         val std = standardVariant
+        if (backend == RuntimeBackend.CPU_MDLA && std == null && expertsDirectory != null) {
+            return forHostExperts()
+        }
         if (std != null) {
             val resolvedName = when (backend) {
                 RuntimeBackend.GPU_VULKAN -> std.displayNameGpu
                     ?: displayName.replace(", NPU)", ", GPU)")
-                // MDLA 直接读取标准 GGUF，沿用 CPU 权重，不能下载 HTP 专用包。
-                RuntimeBackend.CPU, RuntimeBackend.CPU_MDLA -> std.displayNameCpu
+                // 标准 GGUF 继续使用原下载目录，分块版提供独立的选择项。
+                RuntimeBackend.CPU_MDLA -> (std.displayNameCpu ?: displayName)
+                    .replace(", CPU)", ", CPU + MDLA)").replace(", NPU)", ", CPU + MDLA)")
+                RuntimeBackend.CPU -> std.displayNameCpu
                     ?: displayName.replace(", NPU)", ", CPU)")
                 RuntimeBackend.NPU_HEXAGON -> displayName
             }
@@ -305,7 +325,11 @@ data class ModelInfo(
             )
         }
         if (expertsDirectory == null && !isImage) {
-            val tag = if (backend == RuntimeBackend.GPU_VULKAN) "GPU" else "CPU"
+            val tag = when (backend) {
+                RuntimeBackend.GPU_VULKAN -> "GPU"
+                RuntimeBackend.CPU_MDLA -> "CPU + MDLA"
+                else -> "CPU"
+            }
             val labeledName = when {
                 displayName.endsWith(", NPU)") -> displayName.removeSuffix(", NPU)") + ", $tag)"
                 displayName.endsWith(")") -> displayName.dropLast(1) + ", $tag)"
@@ -949,6 +973,11 @@ data class ModelInfo(
         /** All active + retired catalog entries. */
         val ALL_KNOWN_MODELS: List<ModelInfo> = AVAILABLE_MODELS + RETIRED_MODELS
 
+        // 没有标准版的模型已在原目录中显示，只追加有双版本的分块包。
+        private val hostTiledModels = AVAILABLE_MODELS
+            .filter { !it.isImage && it.expertsDirectory != null && it.standardVariant != null }
+            .map { it.forHostExperts() }
+
         // The default selection is Qwen4-35B-A3B Q2_K (first in AVAILABLE_MODELS).
         val DEFAULT_MODEL = AVAILABLE_MODELS.firstOrNull { it.id == "qwen4-35b-a3b-q2k" }
             ?: AVAILABLE_MODELS.first()
@@ -963,9 +992,11 @@ data class ModelInfo(
             backend: RuntimeBackend,
             includeInstalledRetired: ((ModelInfo) -> Boolean)? = null
         ): List<ModelInfo> {
-            val active = AVAILABLE_MODELS
+            val standard = AVAILABLE_MODELS
                 .filter { it.isSupportedOn(backend) }
                 .map { it.resolvedForBackend(backend) }
+            // 分块包与标准 GGUF 并列，开启实验功能不改变用户原先的模型选择。
+            val active = if (backend == RuntimeBackend.CPU_MDLA) standard + hostTiledModels else standard
             if (includeInstalledRetired == null) return active
             val installedRetired = RETIRED_MODELS
                 .filter { it.isSupportedOn(backend) }
@@ -997,6 +1028,9 @@ data class ModelInfo(
             includeRetired: Boolean = false
         ): ModelInfo? {
             if (modelId.isNullOrBlank()) return null
+            if (backend == RuntimeBackend.CPU_MDLA) {
+                hostTiledModels.firstOrNull { it.id == modelId }?.let { return it }
+            }
             val pool = if (includeRetired) ALL_KNOWN_MODELS else AVAILABLE_MODELS
             val raw = pool.firstOrNull { it.id == modelId } ?: return null
             if (!raw.isSupportedOn(backend)) return null

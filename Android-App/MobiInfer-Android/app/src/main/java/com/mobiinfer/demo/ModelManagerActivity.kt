@@ -2184,10 +2184,19 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun setupMdla() {
         if (!LlamaEngine.isMt6991) return
         findViewById<View>(R.id.card_mdla).visibility = View.VISIBLE
+        val decode = findViewById<MaterialSwitch>(R.id.switch_mdla_decode)
+        decode.isChecked = ModelPrefsStore.isMdlaDecodeEnabled(this)
+        decode.setOnCheckedChangeListener { _, enabled ->
+            ModelPrefsStore.setMdlaDecodeEnabled(this, enabled)
+        }
         findViewById<MaterialSwitch>(R.id.switch_mdla).apply {
             isChecked = ModelPrefsStore.isMdlaEnabled(this@ModelManagerActivity)
+            decode.isEnabled = isChecked
             setOnCheckedChangeListener { _, enabled ->
                 ModelPrefsStore.setMdlaEnabled(this@ModelManagerActivity, enabled)
+                decode.isEnabled = enabled
+                // 刷新可用模型列表，已加载的会话在正常重载前继续使用原来的设备。
+                LlamaEngine.updateMdlaCatalog(this@ModelManagerActivity)
             }
         }
     }

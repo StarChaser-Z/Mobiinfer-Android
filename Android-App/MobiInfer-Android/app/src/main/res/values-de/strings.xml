@@ -323,7 +323,10 @@
 <string name="sampling_temp_title">Sampling-Temperatur</string>
 <string name="mdla_title">Dimensity 9400 NPU (experimentell)</string>
 <string name="mdla_inactive">MDLA inaktiv · %1$s</string>
-<string name="mdla_description">Beim Neuladen versuchen Standard-GGUF-Modelle, CPU + MDLA anstelle von Vulkan zu nutzen. Ab 32 Tokens pro Batch kann die NPU Teile der Eingabe verarbeiten. Die CPU übernimmt die Textgenerierung und nicht unterstützte Operationen. Geschwindigkeit und Ausgabe können variieren.</string>
+<string name="mdla_description">Zeigt gekachelte MoE-Modelle an. Nach dem Neuladen können CPU und MDLA die Eingabe gemeinsam verarbeiten. Die CPU übernimmt nicht unterstützte Operationen.</string>
+<string name="mdla_decode_title">Token-Dekodierung auf der NPU</string>
+<string name="mdla_decode_description">Nutzt MDLA nach dem Neuladen auch für Matrixmultiplikationen in dichten Schichten und ausgewählten Experten. Die Gewichtsumwandlung kann die Ausgabe verlangsamen oder verändern.</string>
+<string name="model_desc_mdla_tiled">Experimentelles MoE-Modell. Die CPU entpackt Experten bei Bedarf. MDLA kann Matrixmultiplikationen ausführen. Kein Snapdragon-DSP erforderlich. Spekulative Dekodierung ist deaktiviert.</string>
 <string name="sampling_temp_description">Steuert die Zufälligkeit der Antworten: 0,0 ist deterministisches Greedy-Decoding, 0,6 ist ausgewogen (Standard), höhere Werte erzeugen kreativere Ausgaben. Wirkt ohne Reload sofort ab der nächsten Antwort.</string>
 <string name="sampling_temp_reset">Standard</string>
 <string name="sampling_temp_tier_greedy">Greedy</string>

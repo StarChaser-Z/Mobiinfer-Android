@@ -560,6 +560,23 @@
                                 android:text="@string/mdla_description"
                                 android:textColor="@color/settings_text_secondary"
                                 android:textSize="12sp" />
+
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/switch_mdla_decode"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:fontFamily="sans-serif-medium"
+                                android:saveEnabled="false"
+                                android:text="@string/mdla_decode_title"
+                                android:textColor="@color/settings_text_primary"
+                                android:textSize="14.5sp" />
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="@string/mdla_decode_description"
+                                android:textColor="@color/settings_text_secondary"
+                                android:textSize="12sp" />
                         </LinearLayout>
 
                         <View

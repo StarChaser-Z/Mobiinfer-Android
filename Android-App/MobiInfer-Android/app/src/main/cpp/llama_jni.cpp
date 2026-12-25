@@ -633,6 +633,12 @@ static void configure_cpu_params(llama_model_params & p, bool pure_mmap) {
     p.n_gpu_layers = 0;
     p.devices = g_cpu_only_devices;
     p.use_mmap = true;
+    // 主机分块模型由 llama 自己按路由装载。CPU 重试时也必须保留清单和槽位参数。
+    if (!g_moe && !g_experts_path.empty()) {
+        p.moe_experts_path = g_experts_path.c_str();
+        p.moe_slot_bank = 64;
+        pure_mmap = true;
+    }
     if (pure_mmap) {
         p.load_mode = LLAMA_LOAD_MODE_MMAP;
         p.use_extra_bufts = false;
@@ -1360,18 +1366,31 @@ extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_path,
                                                 jstring jexperts_path, jint memory_budget_mb, jint context_size,
-                                                jboolean enable_mdla) {
+                                                jboolean enable_mdla, jboolean enable_mdla_decode) {
     g_htp_load_rejected.store(false);
     clear_last_error();
     if (g_moe_runtime || g_model || g_context || g_ctx_vision) {
         LOGw("%s: cleaning up stale native state before loading new model", __func__);
         unload_native_state();
     }
-    // 分离专家文件属于 Hexagon 专用格式，禁止交给标准 GGUF 路径。
-    RuntimeBackend active_backend = refresh_runtime_backend(enable_mdla && !jexperts_path);
+    RuntimeBackend active_backend = refresh_runtime_backend(enable_mdla);
+    const bool host_experts = enable_mdla && jexperts_path && active_backend != RuntimeBackend::NPU_HEXAGON;
+    if (active_backend == RuntimeBackend::CPU_MDLA) {
+        // 解码开关在模型加载时固定，避免已缓存的 GGML 计算图中途改变设备归属。
+        std::lock_guard<std::mutex> lock(g_backend_mu);
+        g_mdla.allow_decode = enable_mdla_decode;
+        g_backend_description = g_mdla.description();
+    } else if (host_experts) {
+        // Vulkan 不可直接读取 CPU 专家槽位，驱动不可用时仍可在主机解包并运行。
+        std::lock_guard<std::mutex> lock(g_backend_mu);
+        g_active_backend = active_backend = RuntimeBackend::CPU;
+        g_backend_description = "CPU (tiled MoE)";
+    }
     llama_model_params model_params = llama_model_default_params();
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
-    g_moe = jexperts_path != nullptr;
+    // g_moe 仅表示原有 Hexagon 服务端路径，主机分块模型沿用普通聊天和采样流程。
+    g_moe = jexperts_path != nullptr && !host_experts;
+    g_experts_path.clear();
     g_requested_context_size = context_size > 0
         ? context_size
         : (g_moe ? kDefaultContextSize : DEFAULT_CONTEXT_SIZE);
@@ -1385,7 +1404,7 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     }
 
     g_experts_path.clear();
-    g_batch_size = g_moe ? 8 : (tight_vmem ? TIGHT_VMEM_BATCH_SIZE : BATCH_SIZE);
+    g_batch_size = (g_moe || host_experts) ? 8 : (tight_vmem ? TIGHT_VMEM_BATCH_SIZE : BATCH_SIZE);
     LOGi("Runtime backend=%s (%s) tight_vmem=%d arch=v%d n_batch=%d n_ctx=%d moe_bundle=%d",
          runtime_backend_code(active_backend), g_backend_description.c_str(),
          tight_vmem ? 1 : 0, query_hexagon_arch(), g_batch_size,
@@ -1400,7 +1419,7 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         return 3;
     }
 
-    if (g_moe) {
+    if (g_moe || host_experts) {
         ScopedJniUtfChars path(env, jexperts_path);
         if (!path) {
             set_last_error("Invalid MoE experts path");
@@ -1416,8 +1435,9 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         // MoeRuntime owns and RAII-guards all LLAMA_MOE_* env vars (including
         // LLAMA_MOE_HTP_PACKED_DIR and LLAMA_MOE_IO_POOL) so unload / model
         // switch leaves zero sticky MoE state in the process environment.
-        LOGi("MoE expert bundle: %s; using MoE runtime", g_experts_path.c_str());
-    } else {
+        LOGi("MoE expert bundle: %s; mode=%s", g_experts_path.c_str(), host_experts ? "CPU unpack" : "HTP");
+    }
+    if (!g_moe) {
         unsetenv("LLAMA_MOE_HTP_PACKED_DIR");
     }
 
@@ -3517,9 +3537,15 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
 
     common_batch_clear(g_batch);
     common_batch_add(g_batch, new_token_id, current_position, {0}, true);
+    // 在生成步骤外侧计数，排除提示词尾部的单行矩阵乘。一次解码可运行多个 NPU 节点。
+    const bool count_mdla = g_active_backend == RuntimeBackend::CPU_MDLA && g_mdla.allow_decode;
+    const uint64_t before_mdla = count_mdla ? g_mdla.completed.load() : 0;
     if (llama_decode(g_context, g_batch) != 0) {
         LOGe("%s: llama_decode() failed for generated token", __func__);
         return nullptr;
+    }
+    if (count_mdla && g_mdla.completed.load() > before_mdla) {
+        g_mdla.decoded.fetch_add(1);
     }
 
     current_position++;
